@@ -282,6 +282,7 @@ class CaptureVpnService : VpnService() {
                 } else if (diff > 0x80000000L) {
                     writeToTun(buildIpv4TcpPacket(dstIp, dp, srcIp, sp, sess.serverSeq, sess.clientNextSeq, 0x10, ByteArray(0), false))
                 }
+                Unit
             }
         }
         if (isFin) {
