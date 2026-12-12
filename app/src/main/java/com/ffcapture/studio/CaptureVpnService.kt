@@ -52,6 +52,7 @@ class CaptureVpnService : VpnService() {
         val outChannel: Channel<ByteArray> = Channel(Channel.UNLIMITED),
         @Volatile var clientNextSeq: Long,
         @Volatile var serverSeq: Long,
+        @Volatile var firstTxSeen: Boolean = false,
         @Volatile var closed: Boolean = false
     )
 
@@ -84,7 +85,7 @@ class CaptureVpnService : VpnService() {
         CaptureRepository.setSavedPath(outFile.absolutePath)
 
         val builder = Builder()
-            .setSession("FF Capture Studio")
+            .setSession("FF Capture VIP · Ayan Bro")
             .addAddress("10.1.10.1", 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("8.8.8.8")
@@ -140,7 +141,11 @@ class CaptureVpnService : VpnService() {
         val dstStr = InetAddress.getByAddress(dstIp).hostAddress ?: ""
         val key = "$sp->$dstStr:$dp"
 
-        if (dp != 53) CaptureRepository.addUdpDatagram("App:$sp", "$dstStr:$dp", payload)
+        if (dp == 53) {
+            CaptureRepository.inspectDnsPacket(payload)
+        } else {
+            CaptureRepository.addUdpDatagram("App:$sp", "$dstStr:$dp", payload)
+        }
 
         val sess = udpSockets.getOrPut(key) {
             val ds = DatagramSocket()
@@ -153,7 +158,11 @@ class CaptureVpnService : VpnService() {
                     try {
                         ds.receive(dpkt)
                         val rData = dpkt.data.copyOf(dpkt.length)
-                        if (dp != 53) CaptureRepository.addUdpDatagram("$dstStr:$dp", "App:$sp", rData)
+                        if (dp == 53) {
+                            CaptureRepository.inspectDnsPacket(rData)
+                        } else {
+                            CaptureRepository.addUdpDatagram("$dstStr:$dp", "App:$sp", rData)
+                        }
                         writeToTun(buildIpv4UdpPacket(dstIp, dp, srcIp, sp, rData))
                     } catch (_: Exception) { break }
                 }
@@ -226,7 +235,8 @@ class CaptureVpnService : VpnService() {
                         val n = inStream.read(rBuf)
                         if (n <= 0) break
                         val chunk = rBuf.copyOf(n)
-                        if (dp != 443 && dp != 80) CaptureRepository.addTcpData("RX", "$dstStr:$dp", "App:$sp", chunk)
+                        if (dp == 80) CaptureRepository.inspectHttpPlain("RX", "$dstStr:$dp", "App:$sp", chunk)
+                        else if (dp != 443) CaptureRepository.addTcpData("RX", "$dstStr:$dp", "App:$sp", chunk)
                         synchronized(sess) {
                             writeToTun(buildIpv4TcpPacket(dstIp, dp, srcIp, sp, sess.serverSeq, sess.clientNextSeq, 0x18, chunk, false))
                             sess.serverSeq = (sess.serverSeq + n) and 0xFFFFFFFFL
@@ -260,8 +270,14 @@ class CaptureVpnService : VpnService() {
                     sess.clientNextSeq = (sess.clientNextSeq + payload.size) and 0xFFFFFFFFL
                     sess.outChannel.trySend(payload)
                     writeToTun(buildIpv4TcpPacket(dstIp, dp, srcIp, sp, sess.serverSeq, sess.clientNextSeq, 0x10, ByteArray(0), false))
-                    if (dp != 443 && dp != 80) {
-                        scope.launch { CaptureRepository.addTcpData("TX", "App:$sp", "$dstStr:$dp", payload) }
+                    val first = !sess.firstTxSeen
+                    sess.firstTxSeen = true
+                    scope.launch {
+                        when {
+                            dp == 443 && first -> CaptureRepository.inspectTlsSni(payload, "$dstStr:$dp")
+                            dp == 80 -> CaptureRepository.inspectHttpPlain("TX", "App:$sp", "$dstStr:$dp", payload)
+                            dp != 443 -> CaptureRepository.addTcpData("TX", "App:$sp", "$dstStr:$dp", payload)
+                        }
                     }
                 } else if (diff > 0x80000000L) {
                     writeToTun(buildIpv4TcpPacket(dstIp, dp, srcIp, sp, sess.serverSeq, sess.clientNextSeq, 0x10, ByteArray(0), false))
@@ -331,11 +347,9 @@ class CaptureVpnService : VpnService() {
     }
 
     private fun ipChecksum(buf: ByteArray, off: Int, len: Int): Short {
-        var sum = 0L
-        var i = off
+        var sum = 0L; var i = off
         while (i < off + len) {
-            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
-            i += 2
+            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF); i += 2
         }
         while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
         return (sum.inv() and 0xFFFFL).toShort()
@@ -348,8 +362,7 @@ class CaptureVpnService : VpnService() {
         sum += proto.toLong() + len.toLong()
         var i = off
         while (i + 1 < off + len) {
-            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
-            i += 2
+            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF); i += 2
         }
         if (i < off + len) sum += (buf[i].toInt() and 0xFF) shl 8
         while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
@@ -362,8 +375,8 @@ class CaptureVpnService : VpnService() {
             NotificationChannel(chId, "FF Capture VPN", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, chId)
-            .setContentTitle("FF Capture Studio Active")
-            .setContentText("Capturing Free Fire TCP/UDP packets...")
+            .setContentTitle("FF Capture VIP · Ayan Bro")
+            .setContentText("Capturing Free Fire traffic...")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
